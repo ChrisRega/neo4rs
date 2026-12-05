@@ -49,7 +49,7 @@ impl RoutedConnectionManager {
         let mut servers = self
             .connection_registry
             .servers(db.clone(), imp_user.clone(), bookmarks, router)
-            .await;
+            .await?;
 
         let mut refresh_attempted = false;
 
@@ -75,7 +75,7 @@ impl RoutedConnectionManager {
                 servers = self
                     .connection_registry
                     .refresh_servers(db.clone(), imp_user.clone(), bookmarks, self.router_pool())
-                    .await;
+                    .await?;
                 continue;
             };
 
@@ -108,6 +108,10 @@ impl RoutedConnectionManager {
         self.connection_registry
             .get_default_db(imp_user, bookmarks, self.router_pool())
             .await
+    }
+
+    pub(crate) fn invalidate(&self, db: Option<&str>) {
+        self.connection_registry.invalidate(db);
     }
 
     pub(crate) fn backoff(&self) -> ExponentialBuilder {
@@ -344,7 +348,8 @@ mod tests {
         let cached = manager
             .connection_registry
             .servers(db, None, &[], None)
-            .await;
+            .await
+            .unwrap();
         assert_eq!(provider.fetch_count(), 2);
         assert!(
             cached

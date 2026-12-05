@@ -245,8 +245,9 @@ impl Connection {
         let bytes = tokio::time::timeout(self.recv_timeout, self.recv_bytes())
             .await
             .map_err(|_| Error::ConnectionTimedOut)??;
+        let response = BoltResponse::parse(self.version, bytes.clone())?;
         self.complete_response(&bytes)?;
-        BoltResponse::parse(self.version, bytes)
+        Ok(response)
     }
 
     #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
@@ -255,8 +256,9 @@ impl Connection {
         let bytes = tokio::time::timeout(self.recv_timeout, self.recv_bytes())
             .await
             .map_err(|_| Error::ConnectionTimedOut)??;
+        let response = T::parse(bytes.clone())?;
         self.complete_response(&bytes)?;
-        Ok(T::parse(bytes)?)
+        Ok(response)
     }
 
     pub(crate) fn is_reusable(&self) -> bool {

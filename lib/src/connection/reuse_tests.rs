@@ -76,37 +76,15 @@ async fn receive_response(connection: &mut Connection) -> Result<()> {
 }
 
 #[tokio::test]
-async fn value_decode_error_allows_draining_the_pending_response() {
+async fn value_decode_error_poisoning_prevents_drain_and_reset() {
     let (mut connection, mut peer) = connection().await;
     connection.send(BoltRequest::pull(1, -1)).await.unwrap();
     send_response(&mut peer, &[0xb1, RECORD_SIGNATURE, 0x91, 0xb0, 0x01]).await;
     assert!(receive_response(&mut connection).await.is_err());
-    assert!(!connection.io_in_progress);
+    assert!(connection.io_in_progress);
     assert!(!connection.is_reusable());
-    assert!(matches!(
-        connection.send(BoltRequest::reset()).await,
-        Err(Error::IncompleteBoltExchange)
-    ));
-    send_response(&mut peer, &[0xb1, SUCCESS_SIGNATURE, 0xa0]).await;
-    receive_response(&mut connection).await.unwrap();
-    assert!(connection.is_reusable());
-    connection.send(BoltRequest::reset()).await.unwrap();
-    send_response(&mut peer, &[0xb1, SUCCESS_SIGNATURE, 0xa0]).await;
-    receive_response(&mut connection).await.unwrap();
-    assert!(connection.is_reusable());
-}
-
-#[tokio::test]
-async fn terminal_value_decode_error_does_not_poison_connection() {
-    let (mut connection, mut peer) = connection().await;
-    connection.send(BoltRequest::reset()).await.unwrap();
-    send_response(&mut peer, b"\xb1\x70\xa1\x81x\xb0\x01").await;
-    assert!(receive_response(&mut connection).await.is_err());
-    assert!(connection.is_reusable());
-    connection.send(BoltRequest::reset()).await.unwrap();
-    send_response(&mut peer, &[0xb1, SUCCESS_SIGNATURE, 0xa0]).await;
-    receive_response(&mut connection).await.unwrap();
-    assert!(connection.is_reusable());
+    assert!(connection.drain_pending_responses().await.is_err());
+    assert!(connection.send(BoltRequest::reset()).await.is_err());
 }
 
 #[tokio::test]
@@ -276,4 +254,17 @@ async fn drain_pending_responses_rejects_an_interrupted_read() {
         Err(Error::IncompleteBoltExchange)
     ));
     assert!(!connection.is_reusable());
+}
+
+#[tokio::test]
+async fn malformed_terminal_payload_must_poison_connection() {
+    let (mut connection, mut peer) = connection().await;
+    connection.send(BoltRequest::reset()).await.unwrap();
+    send_response(&mut peer, b"\xb1\x70\xa1\x81x\xb0\x01").await;
+    assert!(receive_response(&mut connection).await.is_err());
+    assert!(
+        !connection.is_reusable(),
+        "decode failure must prohibit pooled reuse"
+    );
+    assert!(connection.drain_pending_responses().await.is_err());
 }

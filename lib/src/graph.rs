@@ -54,6 +54,27 @@ impl ConnectionPoolManager {
         }
     }
 
+    pub(crate) fn observe_query_result<T>(
+        &self,
+        db: Option<&str>,
+        result: &crate::query::QueryResult<T>,
+    ) {
+        #[cfg(feature = "unstable-bolt-protocol-impl-v2")]
+        if let (Self::Routed(manager), Err(error)) = (self, result) {
+            if let crate::Error::Neo4j(error) = error.inner() {
+                if matches!(
+                    error.code(),
+                    "Neo.ClientError.Cluster.NotALeader"
+                        | "Neo.ClientError.General.ForbiddenOnReadOnlyDatabase"
+                ) {
+                    manager.invalidate(db);
+                }
+            }
+        }
+        #[cfg(not(feature = "unstable-bolt-protocol-impl-v2"))]
+        let _ = (db, result);
+    }
+
     fn backoff(&self) -> ExponentialBuilder {
         match self {
             #[cfg(feature = "unstable-bolt-protocol-impl-v2")]

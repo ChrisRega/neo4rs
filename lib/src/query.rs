@@ -306,6 +306,7 @@ pub(crate) struct RetryableQuery<'a> {
 impl RetryableQuery<'_> {
     pub(crate) async fn retry_run(self) -> (Self, QueryResult<RunResult>) {
         let result = self.run().await;
+        self.pool.observe_query_result(self.db.as_deref(), &result);
         (self, result)
     }
 
@@ -316,6 +317,7 @@ impl RetryableQuery<'_> {
 
     pub(crate) async fn retry_execute(self) -> (Self, QueryResult<DetachedRowStream>) {
         let result = self.execute().await;
+        self.pool.observe_query_result(self.db.as_deref(), &result);
         (self, result)
     }
 
