@@ -191,31 +191,50 @@ async fn failed_run_consumes_the_ignored_pull_and_keeps_the_connection_reusable(
 }
 
 #[tokio::test]
-async fn undecodable_record_can_be_drained_and_the_connection_reused() {
+async fn undecodable_record_discards_connection_before_a_fresh_handshake() {
     with_watchdog(async {
-        let (graph, server) = stub(|mut socket| async move {
-            run_and_pull(&mut socket).await;
-            send(&mut socket, SUCCESS_FIELDS).await;
-            send(&mut socket, RECORD_UNDECODABLE).await;
-            send(&mut socket, RECORD_ONE).await;
-            send(&mut socket, SUCCESS_DONE).await;
-            reset(&mut socket).await;
-            run_and_pull(&mut socket).await;
-            one_row(&mut socket).await;
-        })
-        .await;
-        let client = tokio::spawn(async move {
-            let mut stream = graph.execute(query("RETURN 1 AS one")).await.unwrap();
-            assert!(stream.next().await.is_err());
-            // The stream is still positioned inside the same PULL and continues.
-            let row = stream.next().await.unwrap().unwrap();
-            assert_eq!(row.get::<i64>("one").unwrap(), 1);
-            assert!(stream.next().await.unwrap().is_none());
-            stream.finish().await.unwrap();
-            assert_one_row(&graph).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = ConfigBuilder::default()
+            .uri(format!("bolt://{address}"))
+            .user("test")
+            .password("test")
+            .max_connections(1)
+            .fetch_size(10)
+            .connection_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let graph = Graph::connect(config).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut broken, _) = listener.accept().await.unwrap();
+            hello(&mut broken).await;
+            run_and_pull(&mut broken).await;
+            send(&mut broken, SUCCESS_FIELDS).await;
+            send(&mut broken, RECORD_UNDECODABLE).await;
+            send(&mut broken, RECORD_ONE).await;
+            send(&mut broken, SUCCESS_DONE).await;
+            let mut byte = [0];
+            assert_eq!(
+                broken.read(&mut byte).await.unwrap(),
+                0,
+                "no RESET after decode error"
+            );
+            let (mut fresh, _) = listener.accept().await.unwrap();
+            hello(&mut fresh).await;
+            run_and_pull(&mut fresh).await;
+            one_row(&mut fresh).await;
+            reset(&mut fresh).await;
+            run_and_pull(&mut fresh).await;
+            one_row(&mut fresh).await;
         });
+        let mut stream = graph.execute(query("RETURN 1 AS one")).await.unwrap();
+        assert!(stream.next().await.is_err());
+        // Even valid buffered replies cannot make an undecodable exchange safe.
+        assert!(stream.next().await.is_err());
+        assert!(stream.finish().await.is_err());
+        assert_one_row(&graph).await;
+        assert_one_row(&graph).await;
         server.await.unwrap();
-        client.await.unwrap();
     })
     .await;
 }

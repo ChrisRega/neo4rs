@@ -6,7 +6,7 @@ use crate::routing::routing_table_provider::RoutingTableProvider;
 use crate::routing::types::{BoltServer, DatabaseServerMap, DatabaseTable, PoolRegistry};
 use crate::utils::ConcurrentHashMap;
 use crate::{Config, Database, Error};
-use log::{debug, error};
+use log::debug;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -68,11 +68,11 @@ impl ConnectionRegistry {
         imp_user: Option<ImpersonateUser>,
         bookmarks: &[String],
         router: Option<ConnectionPool>,
-    ) -> Vec<BoltServer> {
+    ) -> Result<Vec<BoltServer>, Error> {
         if let Some(db_name) = db.as_deref() {
             if let Some(table) = self.databases.get(db_name) {
                 if !table.is_expired() {
-                    return table.resolve();
+                    return Ok(table.resolve());
                 }
                 debug!("Routing table for database {db_name} is expired");
             }
@@ -86,22 +86,17 @@ impl ConnectionRegistry {
         imp_user: Option<ImpersonateUser>,
         bookmarks: &[String],
         router: Option<ConnectionPool>,
-    ) -> Vec<BoltServer> {
-        match self
-            .fetch_routing_table(db.clone(), imp_user, bookmarks, router)
-            .await
-        {
-            Ok(new_table) => {
-                let db_name = new_table.db.as_deref().unwrap_or("").to_owned();
-                let database_table: DatabaseTable = new_table.into();
-                let servers = database_table.resolve();
-                debug!("Routing table for database {db_name} refreshed");
-                servers
-            }
-            Err(e) => {
-                error!("Failed to refresh routing table for database {db:?}: {e}");
-                vec![]
-            }
+    ) -> Result<Vec<BoltServer>, Error> {
+        let table = self
+            .fetch_routing_table(db, imp_user, bookmarks, router)
+            .await?;
+        let table: DatabaseTable = table.into();
+        Ok(table.resolve())
+    }
+
+    pub(crate) fn invalidate(&self, db: Option<&str>) {
+        if let Some(table) = db.and_then(|name| self.databases.get(name)) {
+            table.invalidate();
         }
     }
 
@@ -241,6 +236,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn routing_refresh_failure_is_not_an_empty_topology() {
+        let config = make_config();
+        let registry =
+            ConnectionRegistry::new(&config, Arc::new(TestRoutingTableProvider::new(&[])));
+        for db in [None, Some(Database::from("missing"))] {
+            assert!(matches!(registry.servers(db, None, &[], None).await,
+                Err(Error::RoutingTableRefreshFailed(message)) if message == "No routing table available"));
+        }
+        registry
+            .update(
+                &config,
+                &RoutingTable {
+                    ttl: 0,
+                    db: Some("expired".into()),
+                    servers: vec![],
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            registry
+                .servers(Some("expired".into()), None, &[], None)
+                .await,
+            Err(Error::RoutingTableRefreshFailed(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn test_available_servers() {
         let readers = vec![
             Server {
@@ -285,7 +307,7 @@ mod tests {
         ));
 
         let db = Some(Database::from("neo4j"));
-        let servers = registry.servers(None, None, &[], None).await;
+        let servers = registry.servers(None, None, &[], None).await.unwrap();
         assert_eq!(servers.len(), 5);
         assert_eq!(registry.pool_registry.keys().len(), 3);
         registry.mark_unavailable(&BoltServer {
@@ -293,7 +315,7 @@ mod tests {
             port: 7687,
             role: "WRITE".to_string(),
         });
-        let servers = registry.servers(db, None, &[], None).await;
+        let servers = registry.servers(db, None, &[], None).await.unwrap();
         assert_eq!(servers.len(), 3);
         assert_eq!(registry.pool_registry.keys().len(), 2);
     }
@@ -388,13 +410,19 @@ mod tests {
         let db1 = Some(Database::from("db1"));
         let db2 = Some(Database::from("db2"));
 
-        let servers = registry.servers(None, None, &[], None).await;
+        let servers = registry.servers(None, None, &[], None).await.unwrap();
         assert_eq!(servers.len(), 5);
 
-        let servers = registry.servers(db1.clone(), None, &[], None).await;
+        let servers = registry
+            .servers(db1.clone(), None, &[], None)
+            .await
+            .unwrap();
         assert_eq!(servers.len(), 5);
 
-        let servers = registry.servers(db2.clone(), None, &[], None).await;
+        let servers = registry
+            .servers(db2.clone(), None, &[], None)
+            .await
+            .unwrap();
         assert_eq!(servers.len(), 5);
 
         assert_eq!(registry.pool_registry.keys().len(), 9);
@@ -405,11 +433,11 @@ mod tests {
             role: "READ".to_string(),
         });
 
-        let servers = registry.servers(db, None, &[], None).await;
+        let servers = registry.servers(db, None, &[], None).await.unwrap();
         assert_eq!(servers.len(), 4);
-        let servers = registry.servers(db1, None, &[], None).await;
+        let servers = registry.servers(db1, None, &[], None).await.unwrap();
         assert_eq!(servers.len(), 4);
-        let servers = registry.servers(db2, None, &[], None).await;
+        let servers = registry.servers(db2, None, &[], None).await.unwrap();
         assert_eq!(servers.len(), 5);
         assert_eq!(registry.pool_registry.keys().len(), 8);
     }
@@ -475,7 +503,7 @@ mod tests {
         let registry = ConnectionRegistry::new(&config, provider.clone());
 
         let db = Some(Database::from("neo4j"));
-        let servers = registry.servers(db.clone(), None, &[], None).await;
+        let servers = registry.servers(db.clone(), None, &[], None).await.unwrap();
         assert_eq!(provider.fetch_count(), 1);
         assert!(
             servers
@@ -488,11 +516,14 @@ mod tests {
             port: 7687,
             role: "WRITE".to_string(),
         });
-        let servers = registry.servers(db.clone(), None, &[], None).await;
+        let servers = registry.servers(db.clone(), None, &[], None).await.unwrap();
         assert_eq!(provider.fetch_count(), 1);
         assert!(!servers.iter().any(|s| s.role == "WRITE"));
 
-        let servers = registry.refresh_servers(db.clone(), None, &[], None).await;
+        let servers = registry
+            .refresh_servers(db.clone(), None, &[], None)
+            .await
+            .unwrap();
         assert_eq!(provider.fetch_count(), 2);
         assert!(
             servers
@@ -500,7 +531,7 @@ mod tests {
                 .any(|s| s.role == "WRITE" && s.address == "host2")
         );
 
-        let servers = registry.servers(db, None, &[], None).await;
+        let servers = registry.servers(db, None, &[], None).await.unwrap();
         assert_eq!(provider.fetch_count(), 2);
         assert!(
             servers

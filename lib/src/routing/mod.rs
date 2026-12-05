@@ -167,3 +167,6 @@ pub use load_balancing::round_robin_strategy::RoundRobinStrategy;
 pub use routed_connection_manager::RoutedConnectionManager;
 pub use routing_table_provider::ClusterRoutingTableProvider;
 use types::BoltServer;
+
+#[cfg(test)]
+mod former_writer_tests;

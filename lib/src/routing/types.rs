@@ -3,6 +3,10 @@ use crate::pool::ConnectionPool;
 use crate::routing::{RoutingTable, Server};
 use crate::utils::ConcurrentHashMap;
 use std::hash::Hash;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 /// Represents a Bolt server, with its address, port and role.
@@ -48,6 +52,7 @@ pub(crate) struct DatabaseTable {
     servers: Vec<BoltServer>,
     last_updated: std::time::Instant,
     ttl: Duration,
+    invalidated: Arc<AtomicBool>,
 }
 
 impl Default for DatabaseTable {
@@ -56,6 +61,7 @@ impl Default for DatabaseTable {
             servers: Vec::new(),
             last_updated: std::time::Instant::now(),
             ttl: Duration::from_secs(0),
+            invalidated: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -72,13 +78,18 @@ impl From<&RoutingTable> for DatabaseTable {
             servers: table.resolve(),
             last_updated: std::time::Instant::now(),
             ttl: Duration::from_secs(table.ttl),
+            invalidated: Arc::new(AtomicBool::new(false)),
         }
     }
 }
 
 impl DatabaseTable {
     pub(crate) fn is_expired(&self) -> bool {
-        self.last_updated.elapsed() >= self.ttl
+        self.invalidated.load(Ordering::Acquire) || self.last_updated.elapsed() >= self.ttl
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.invalidated.store(true, Ordering::Release);
     }
 
     pub(crate) fn resolve(&self) -> Vec<BoltServer> {
@@ -96,3 +107,28 @@ impl DatabaseTable {
 pub(crate) type PoolRegistry = ConcurrentHashMap<NeoUrl, ConnectionPool>;
 /// A map of registries, indexed by the database name.
 pub(crate) type DatabaseServerMap = ConcurrentHashMap<String, DatabaseTable>;
+
+#[cfg(test)]
+mod invalidation_tests {
+    use super::*;
+
+    #[test]
+    fn invalidation_is_shared_but_does_not_expire_a_replacement_table() {
+        let routing = RoutingTable {
+            ttl: 300,
+            db: Some("default".into()),
+            servers: vec![Server {
+                role: "ROUTE".into(),
+                addresses: vec!["localhost:7687".into()],
+            }],
+        };
+        let table = DatabaseTable::from(&routing);
+        let copy = table.clone();
+        let replacement = DatabaseTable::from(&routing);
+        assert!(!copy.is_expired());
+        table.invalidate();
+        assert!(copy.is_expired());
+        assert!(!replacement.is_expired());
+        assert_eq!(copy.resolve(), replacement.resolve());
+    }
+}
